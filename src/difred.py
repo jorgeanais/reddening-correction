@@ -1,8 +1,9 @@
 from astropy.table import Table, hstack
 import numpy as np
 import pickle
+from shapely.geometry import Point, Polygon
 
-from astropy.stats import sigma_clip
+from astropy.stats import sigma_clip, biweight
 from scipy import stats
 from scipy.interpolate import CubicSpline
 from sklearn import neighbors
@@ -42,7 +43,7 @@ def _append_array_to_table(
     """Append an array to an astropy table. If epoch is given, then column name are renamed: colname_epoch"""
 
     if epoch is not None:
-        columns = [c + f"_{epoch}" for c in columns]
+        columns = [f"{c}_{epoch}" for c in columns]
     return hstack([table, _array2cols(array, columns)])
 
 
@@ -56,6 +57,12 @@ def _sigmaclip_median(array: np.ndarray) -> float:
     )
     return np.median(clipped)
 
+def _biweight_location(data: np.ndarray) -> float:
+    """Get the biweight location of a data array, removing outliers"""
+
+    x = data.copy()
+    x = x[~np.isnan(x)]
+    return biweight.biweight_location(x)
 
 def apply_differential_reddening_correction(
     drpl: list[DifRedClusterParams],
@@ -98,11 +105,15 @@ def differential_reddening_correction(
 
     # Select only data from stars within the MS CMD region
     cmd_data = _cols2array(membertable, [color, magnitude])
-    ms_mask, ms_data = replace_points_outside_rectangle_region_with_nan(
+    #ms_mask, ms_data = replace_points_outside_rectangle_region_with_nan(
+    ms_mask, ms_data = replace_points_outside_polygon_region_with_nan_shapely(
         cmd_data, ms_region
     )
     membertable = _append_array_to_table(
-        membertable, ms_data, [f"ms_{color}", f"ms_{magnitude}"]
+        membertable, # The code snippet you provided is not valid Python code. It seems to be a
+        # comment or placeholder text. If you provide the actual code or more context, I
+        # can help explain what it does.
+        ms_data, [f"ms_{color}", f"ms_{magnitude}"]
     )
     membertable = _append_array_to_table(membertable, ms_mask, ["ms_mask"])
     plot_cmd_reddening_vector(
@@ -129,12 +140,13 @@ def differential_reddening_correction(
         membertable, abs_ord_data, ["abscissa_ms", "ordinate_ms"]
     )
 
-    # Get fiducial line (only for the first epoch)
-    fiducial_line, median_abscissa, median_ordinate = fit_fiducial_line(
-        abs_ord_data_ms, bin_width=drparams.bin_width
-    )
 
     for epoch in range(epochs):
+        
+        # Get fiducial line (only for the first epoch)
+        fiducial_line, median_abscissa, median_ordinate = fit_fiducial_line(
+            abs_ord_data_ms, bin_width=drparams.bin_width
+        )
 
         # Get `Δ abscissa` from fiducial line
         delta_abscissa = get_delta_abscissa(abs_ord_data, fiducial_line)
@@ -145,7 +157,7 @@ def differential_reddening_correction(
         # Selection of reference stars
         ref_stars = get_points_within_range(abs_ord_data[1], ref_stars_range)
         membertable = _append_array_to_table(
-            membertable, ref_stars, ["ref_stars"], epoch
+            membertable, ref_stars*ms_mask, ["ref_stars"], epoch
         )
 
         # Estimation of differential extinction
@@ -158,10 +170,10 @@ def differential_reddening_correction(
 
         # Get main sequence abscissa and ordinate for each epoch.
         # Not in use since fiducial line is only calculated for the first epoch.
-        # abs_ord_data_ms = _cols2array(
-        #     membertable[membertable["ms_mask"]],
-        #     [f"abscissa_{epoch + 1}", f"ordinate_{epoch + 1}"],
-        # )
+        abs_ord_data_ms = _cols2array(
+            membertable[membertable["ms_mask"]],
+            [f"abscissa_{epoch + 1}", f"ordinate_{epoch + 1}"],
+        )
 
         plot_rotated_cmd(
             membertable,
@@ -224,6 +236,43 @@ def replace_points_outside_rectangle_region_with_nan(
     data[:, ~mask] = np.nan
     return mask, data
 
+def replace_points_outside_polygon_region_with_nan_shapely(
+    data: np.ndarray,
+    polygon_vertices: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """
+    Replace points outside a polygonal region with NaNs using Shapely.
+    
+    Parameters
+    ----------
+    data : np.ndarray
+        Array of shape (2, N) where the first row is x and second row is y.
+    polygon_vertices : np.ndarray
+        Array of shape (M, 2) with the vertices of the polygon (in order).
+    
+    Returns
+    -------
+    mask : np.ndarray
+        Boolean array of shape (N,) where True means the point is inside the polygon.
+    new_data : np.ndarray
+        Copy of `data` with points outside the polygon replaced by NaN.
+    """
+    data_copy = data.copy()
+
+    # Create the polygon
+    polygon = Polygon(polygon_vertices)
+
+    # Test each point
+    mask = np.array([
+        polygon.contains(Point(x, y)) or polygon.touches(Point(x, y))
+        for x, y in data_copy.T
+    ])
+
+    # Replace outside points with NaN
+    data_copy[:, ~mask] = np.nan
+
+    return mask, data_copy
+
 
 def linear_transformation(
     data: np.ndarray,
@@ -281,7 +330,7 @@ def fit_fiducial_line(
 
     # Notice that we want the abscissa value as function of the ordinate value
     return (
-        CubicSpline(median_ordinate, median_abscissa),
+        CubicSpline(median_ordinate, median_abscissa, bc_type="natural"),
         median_abscissa,
         median_ordinate,
     )
@@ -294,12 +343,9 @@ def get_delta_abscissa(data: np.ndarray, fiducial_line: CubicSpline) -> np.ndarr
 
 
 def diffred_estimation(
-    table: Table, epoch: int, k: float = 35, plots: bool = False
+    table: Table, epoch: int, k: int = 35, plots: bool = False
 ) -> np.ndarray:
     """Get the median color residual along the reddening vector (Δ abscissa) from k nearest neighbors"""
-
-    # from sklearn.metrics import pairwise_distances
-    # dist_matrix = pairwise_distances(coords.T, metric='haversine')
 
     # check that table lenght is greater than k
     if len(table) < k:
@@ -314,8 +360,9 @@ def diffred_estimation(
         _cols2array(reference_star_table, ["RA_ICRS", "DE_ICRS"])
     )
 
-    # Find k-nearest reference stars metric: haversine
-    nn = NearestNeighbors(n_neighbors=k, metric="minkowski").fit(coords_ref_stars.T)
+    # Find k-nearest references
+    nn = NearestNeighbors(n_neighbors=k, metric="haversine").fit(coords_ref_stars.T)
+    # nn = NearestNeighbors(radius=30/206265, metric="haversine").fit(coords_ref_stars.T)
     dist, indxs = nn.kneighbors(coords.T, return_distance=True)
 
     # Get median Δ abscissa values from k nearest reference stars
@@ -330,7 +377,7 @@ def diffred_estimation(
     # neighbors_deltas_n = np.where(dist > 0.001, neighbors_deltas, np.nan)
     # print("Avg. non nan values", np.mean(np.sum(~np.isnan(neighbors_deltas_n), axis=1)))
 
-    # median_delta_abscissa = np.nanmedian(neighbors_deltas, axis=1)
+    median_delta_abscissa = np.nanmedian(neighbors_deltas, axis=1)
     median_delta_abscissa = np.nanmedian(
         sigma_clip(
             neighbors_deltas,
@@ -342,6 +389,9 @@ def diffred_estimation(
         ),
         axis=1,
     )
+    
+    # Use robust estimation instead of sigma clipping
+    # median_delta_abscissa = biweight.biweight_location(neighbors_deltas, axis=1)
 
     # Replace nan values with 0
     median_delta_abscissa = np.nan_to_num(median_delta_abscissa)
